@@ -8,9 +8,6 @@ decides *which* organism grows, which lets us breed hybrids, mutants and chimera
 Project for the *Deep Learning and Applied AI* exam (Sapienza, a.y. 2025/2026).
 Areas: artificial life, image generation.
 
-- Design: [`docs/design.md`](docs/design.md)
-- Plan: [`docs/plan.md`](docs/plan.md)
-
 ## Setup
 
 Requires [uv](https://docs.astral.sh/uv/) and Python 3.11.
