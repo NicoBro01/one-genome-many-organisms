@@ -8,6 +8,7 @@ Every pixel of the grid is a cell described by CHANNELS numbers:
 """
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 CHANNELS = 16
@@ -80,3 +81,58 @@ def alive_mask(x: torch.Tensor) -> torch.Tensor:
     """
     alpha = x[:, 3:4]
     return F.max_pool2d(alpha, kernel_size=3, stride=1, padding=1) > ALIVE_THRESHOLD
+
+
+# ------------------------------------------------------------------ the update rule
+
+
+class NCA(nn.Module):
+    """A Neural Cellular Automaton: one small network shared by every cell.
+
+    At each step every cell perceives its neighbourhood (48 numbers), the rule
+    turns that into a change of its own state (16 numbers), a random half of the
+    cells apply the change, and cells left without mature neighbours die.
+    """
+
+    def __init__(self, channels: int = CHANNELS, hidden: int = 128, fire_rate: float = 0.5):
+        super().__init__()
+        self.channels = channels
+        self.fire_rate = fire_rate
+
+        # The rule is a tiny 2-layer network applied to every cell independently.
+        # A 1x1 convolution is exactly that: it looks at one cell at a time (no
+        # neighbours) and applies the same weights everywhere on the grid.
+        self.rule = nn.Sequential(
+            nn.Conv2d(3 * channels, hidden, kernel_size=1),               # 48 -> 128
+            nn.ReLU(),
+            nn.Conv2d(hidden, channels, kernel_size=1, bias=False),       # 128 -> 16
+        )
+
+        # Zero-initialise the last layer: before training the rule outputs 0, so
+        # the automaton starts by "doing nothing" and training only has to add
+        # useful changes, instead of first undoing random chaos.
+        nn.init.zeros_(self.rule[-1].weight)
+
+    def step(self, x: torch.Tensor) -> torch.Tensor:
+        """One update of the whole grid. x: [n, C, H, W] -> [n, C, H, W]."""
+        pre_alive = alive_mask(x)
+
+        # 1. Perceive and decide: dx is how much each cell wants to change.
+        dx = self.rule(perceive(x))
+
+        # 2. Stochastic update: each cell flips a coin and applies dx only with
+        #    probability fire_rate. One coin per cell (shape [n, 1, H, W]), shared
+        #    by all its channels, so a cell updates either completely or not at all.
+        fire = torch.rand(x.shape[0], 1, x.shape[2], x.shape[3], device=x.device) < self.fire_rate
+        x = x + dx * fire
+
+        # 3. Alive masking: a cell survives only if it had a mature neighbour
+        #    before AND after the update. Everything else is reset to empty (0).
+        post_alive = alive_mask(x)
+        return x * (pre_alive & post_alive)
+
+    def forward(self, x: torch.Tensor, steps: int) -> torch.Tensor:
+        """Run the automaton for a number of steps."""
+        for _ in range(steps):
+            x = self.step(x)
+        return x

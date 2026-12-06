@@ -2,7 +2,7 @@
 
 import torch
 
-from nca.model import ALIVE_THRESHOLD, CHANNELS, alive_mask, make_seed, perceive
+from nca.model import ALIVE_THRESHOLD, CHANNELS, NCA, alive_mask, make_seed, perceive
 
 
 # ---------------------------------------------------------------- seed
@@ -98,3 +98,77 @@ def test_alive_mask_threshold():
     assert alive_mask(x).sum() == 0
     x[0, 3, 2, 2] = ALIVE_THRESHOLD + 0.01
     assert alive_mask(x).sum() == 9
+
+
+# ---------------------------------------------------------------- update rule
+
+def random_rule(model: NCA, seed: int = 0) -> NCA:
+    """Give the last layer random (non-zero) weights, so the rule actually does something.
+
+    A freshly created NCA does nothing (its last layer is zero), which is good for
+    training but useless for testing how updates and masks behave.
+    """
+    torch.manual_seed(seed)
+    torch.nn.init.normal_(model.rule[-1].weight, std=0.1)
+    return model
+
+
+def test_param_count():
+    # Layer 1: 48 inputs x 128 outputs + 128 biases = 6272
+    # Layer 2: 128 inputs x 16 outputs, no bias      = 2048
+    model = NCA()
+    assert sum(p.numel() for p in model.parameters()) == 6272 + 2048 == 8320
+
+
+def test_zero_init_step_is_identity_on_seed():
+    # Untrained, the rule outputs exactly 0: one step leaves the seed unchanged.
+    model = NCA()
+    seed = make_seed(2)
+    assert torch.equal(model.step(seed), seed)
+
+
+def test_forward_shape():
+    model = random_rule(NCA())
+    out = model(make_seed(2), steps=5)
+    assert out.shape == (2, CHANNELS, 72, 72)
+
+
+def test_dead_region_stays_dead():
+    # Life spreads at most one cell per step: after k steps, every cell farther
+    # than k from the centre (in any direction, diagonals included) must still be
+    # exactly 0, whatever the weights are.
+    model = random_rule(NCA())
+    k = 6
+    out = model(make_seed(1), steps=k)
+    rows = torch.arange(72).view(-1, 1)
+    cols = torch.arange(72).view(1, -1)
+    distance = torch.maximum((rows - 36).abs(), (cols - 36).abs())  # [72, 72]
+    far = distance > k
+    assert out[0][:, far].abs().sum() == 0
+
+
+def test_isolated_cell_dies():
+    # A cell whose alpha (and its neighbours') is below the threshold is not
+    # "alive": after a step all its channels are zeroed.
+    model = random_rule(NCA())
+    x = torch.zeros(1, CHANNELS, 9, 9)
+    x[0, :, 4, 4] = 0.05  # every channel, alpha included, below ALIVE_THRESHOLD
+    assert model.step(x).abs().sum() == 0
+
+
+def test_fire_rate_updates_about_half():
+    # With fire_rate = 0.5 roughly half of the living cells change at each step.
+    model = random_rule(NCA(fire_rate=0.5))
+    x = torch.zeros(1, CHANNELS, 40, 40)
+    x[0, 3:] = 1.0  # a grid full of living cells
+    changed = (model.step(x) != x).any(dim=1).float().mean().item()
+    assert 0.4 < changed < 0.6
+
+
+def test_fire_rate_one_updates_all():
+    # With fire_rate = 1.0 every living cell changes at every step.
+    model = random_rule(NCA(fire_rate=1.0))
+    x = torch.zeros(1, CHANNELS, 40, 40)
+    x[0, 3:] = 1.0
+    changed = (model.step(x) != x).any(dim=1).float().mean().item()
+    assert changed > 0.99
