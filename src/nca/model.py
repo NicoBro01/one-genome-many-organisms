@@ -140,3 +140,26 @@ class NCA(nn.Module):
         for _ in range(steps):
             x = self.step(x)
         return x
+
+
+# ------------------------------------------------------------------ evaluation
+
+
+@torch.no_grad()
+def rollout(model: NCA, x: torch.Tensor, steps: int, every: int = 1, **kw) -> list[torch.Tensor]:
+    """Run the automaton only to *look* at it, keeping a snapshot every `every` steps.
+
+    Returns the states at steps 0, every, 2*every, ..., steps (copied to the CPU).
+    Extra keyword arguments are passed on to model.step (used later for genomes).
+
+    @torch.no_grad() switches off gradient tracking for the whole function. During
+    training PyTorch must remember every intermediate state to backpropagate through
+    them; here we never backpropagate, so remembering them would only fill the memory:
+    1000 steps would mean 1000 copies of the grid plus the network activations.
+    """
+    states = [x.cpu()]
+    for t in range(1, steps + 1):
+        x = model.step(x, **kw)
+        if t % every == 0:
+            states.append(x.cpu())
+    return states

@@ -2,7 +2,7 @@
 
 import torch
 
-from nca.model import ALIVE_THRESHOLD, CHANNELS, NCA, alive_mask, make_seed, perceive
+from nca.model import ALIVE_THRESHOLD, CHANNELS, NCA, alive_mask, make_seed, perceive, rollout
 
 
 # ---------------------------------------------------------------- seed
@@ -172,3 +172,23 @@ def test_fire_rate_one_updates_all():
     x[0, 3:] = 1.0
     changed = (model.step(x) != x).any(dim=1).float().mean().item()
     assert changed > 0.99
+
+
+# ---------------------------------------------------------------- rollout (Day 6)
+
+def test_long_rollout_no_grad():
+    # A long evaluation run must not build the autograd graph: with gradients,
+    # 1000 steps would keep every intermediate state in memory.
+    model = random_rule(NCA())
+    states = rollout(model, make_seed(1, size=32), steps=1000, every=100)
+    assert len(states) == 11  # steps 0, 100, 200, ..., 1000
+    assert not any(s.requires_grad for s in states)
+    assert all(s.device.type == "cpu" for s in states)
+
+
+def test_rollout_first_state_is_the_input():
+    model = random_rule(NCA())
+    x = make_seed(1, size=32)
+    states = rollout(model, x, steps=10, every=5)
+    assert len(states) == 3  # steps 0, 5, 10
+    assert torch.equal(states[0], x)
