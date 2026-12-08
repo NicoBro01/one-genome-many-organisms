@@ -3,11 +3,13 @@
 All runs here are tiny and on the CPU, so the whole file takes a few seconds.
 """
 
+from dataclasses import replace
+
 import pytest
 import torch
 
 import nca.train
-from nca.train import TrainConfig, get_device, load_run, train
+from nca.train import TrainConfig, get_device, load_run, lr_at, train
 
 
 def tiny_config(out_dir, **overrides) -> TrainConfig:
@@ -58,3 +60,41 @@ def test_run_roundtrip(tmp_path):
     saved = torch.load(tmp_path / "model.pt")
     for name, tensor in model.state_dict().items():
         assert torch.equal(tensor, saved[name])
+
+
+# ---------------------------------------------------------------- resuming
+
+def test_resume_matches_uninterrupted_run(tmp_path):
+    # Stopping after 3 iterations and resuming up to 6 must give exactly the same
+    # losses as 6 iterations in a row. lr_drop_step=4 makes the learning-rate
+    # drop happen after the restart, so that is checked too.
+    full = train(tiny_config(tmp_path / "full", steps=6, lr_drop_step=4, save_every=3))
+
+    part = tiny_config(tmp_path / "part", steps=3, lr_drop_step=4, save_every=3)
+    train(part)                                             # "interrupted" after 3 iterations
+    resumed = train(replace(part, steps=6), resume=True)    # continue up to 6
+
+    assert resumed == full
+
+
+def test_resume_without_checkpoint_raises(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        train(tiny_config(tmp_path, steps=3), resume=True)
+
+
+def test_resume_old_checkpoint_without_train_state(tmp_path):
+    # Checkpoints saved before train_state.pt existed only have weights and losses:
+    # training must still continue from where they stopped.
+    cfg = tiny_config(tmp_path, steps=3)
+    first = train(cfg)
+    (tmp_path / "train_state.pt").unlink()
+    resumed = train(replace(cfg, steps=5), resume=True)
+    assert len(resumed) == 5
+    assert resumed[:3] == first
+
+
+def test_lr_schedule():
+    cfg = TrainConfig(lr=2e-3, lr_drop_step=2000)
+    assert lr_at(0, cfg) == 2e-3
+    assert lr_at(1999, cfg) == 2e-3
+    assert lr_at(2000, cfg) == pytest.approx(2e-4)

@@ -9,6 +9,8 @@ One training iteration:
 
 Run from the repository root, e.g.:
     uv run python -m nca.train --targets lizard --steps 8000 --out runs/growing
+and, after stopping it, continue with:
+    uv run python -m nca.train --out runs/growing --resume
 """
 
 import argparse
@@ -40,12 +42,20 @@ class TrainConfig:
     out_dir: str = "runs/debug"             # where config, losses and weights are saved
     device: str | None = None               # "mps", "cpu", ... (None = pick automatically)
     log_every: int = 100                    # print progress every N iterations (0 = never)
-    save_every: int = 500                   # save a checkpoint every N iterations
+    save_every: int = 100                   # save a checkpoint every N iterations
 
 
 def get_device() -> torch.device:
     """The Apple-silicon GPU (MPS) if available, otherwise the CPU."""
     return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+
+
+def lr_at(i: int, cfg: TrainConfig) -> float:
+    """Learning rate at iteration i: big steps early to learn fast, small steps later to fine-tune.
+
+    It only depends on i, so a resumed run gets the right value with nothing to restore.
+    """
+    return cfg.lr if i < cfg.lr_drop_step else cfg.lr * 0.1
 
 
 def normalize_grads(model: nn.Module) -> None:
@@ -60,8 +70,16 @@ def normalize_grads(model: nn.Module) -> None:
             p.grad /= p.grad.norm() + 1e-8  # + 1e-8 avoids dividing by zero
 
 
-def save_run(model: NCA, cfg: TrainConfig, losses: list[float]) -> None:
-    """Write config.json, losses.csv and model.pt into cfg.out_dir."""
+# ------------------------------------------------------------------ saving and loading
+
+
+def save_run(model: NCA, cfg: TrainConfig, losses: list[float],
+             optimizer: torch.optim.Optimizer | None = None, rng: random.Random | None = None) -> None:
+    """Write everything needed to use the model, or to resume training, into cfg.out_dir.
+
+    config.json, losses.csv, model.pt: the results (enough to use the trained model).
+    train_state.pt: what resuming needs on top of that (iteration, Adam, random generators).
+    """
     out = Path(cfg.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / "config.json").write_text(json.dumps(asdict(cfg), indent=2))
@@ -71,22 +89,49 @@ def save_run(model: NCA, cfg: TrainConfig, losses: list[float]) -> None:
         writer.writerows(enumerate(losses))
     torch.save(model.state_dict(), out / "model.pt")
 
+    if optimizer is not None and rng is not None:
+        state = {
+            "step": len(losses),                    # iterations completed so far
+            "optimizer": optimizer.state_dict(),    # Adam's memory of past gradients
+            "python_rng": rng.getstate(),           # rollout lengths
+            "torch_rng": torch.get_rng_state(),     # random numbers on the CPU
+        }
+        if torch.backends.mps.is_available():
+            state["mps_rng"] = torch.mps.get_rng_state()  # random numbers on the GPU (fire-rate coins)
+        torch.save(state, out / "train_state.pt")
 
-def load_run(out_dir: str) -> tuple[NCA, TrainConfig]:
-    """Load a trained model (on the CPU) and its configuration from a run folder."""
-    out = Path(out_dir)
-    settings = json.loads((out / "config.json").read_text())
+
+def load_config(out_dir: str) -> TrainConfig:
+    """Read the configuration saved in a run folder."""
+    settings = json.loads((Path(out_dir) / "config.json").read_text())
     # JSON has no tuples: lists come back as lists, so we convert them.
     settings["targets"] = tuple(settings["targets"])
     settings["rollout"] = tuple(settings["rollout"])
-    cfg = TrainConfig(**settings)
+    return TrainConfig(**settings)
+
+
+def load_losses(out_dir: str) -> list[float]:
+    """Read the losses saved in a run folder."""
+    with open(Path(out_dir) / "losses.csv") as f:
+        return [float(row["loss"]) for row in csv.DictReader(f)]
+
+
+def load_run(out_dir: str) -> tuple[NCA, TrainConfig]:
+    """Load a trained model (on the CPU) and its configuration from a run folder."""
     model = NCA()
-    model.load_state_dict(torch.load(out / "model.pt", map_location="cpu"))
-    return model, cfg
+    model.load_state_dict(torch.load(Path(out_dir) / "model.pt", map_location="cpu"))
+    return model, load_config(out_dir)
 
 
-def train(cfg: TrainConfig) -> list[float]:
-    """Train an NCA according to cfg. Returns the loss of every iteration."""
+# ------------------------------------------------------------------ training
+
+
+def train(cfg: TrainConfig, resume: bool = False) -> list[float]:
+    """Train an NCA according to cfg. Returns the loss of every iteration.
+
+    With resume=True, continue the run saved in cfg.out_dir from its last checkpoint
+    up to cfg.steps iterations.
+    """
     # Reproducibility: fix every source of randomness (weights, coin flips, rollout lengths).
     torch.manual_seed(cfg.seed)
     rng = random.Random(cfg.seed)
@@ -96,13 +141,34 @@ def train(cfg: TrainConfig) -> list[float]:
 
     model = NCA().to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
-    # After lr_drop_step iterations multiply the learning rate by 0.1:
-    # big steps early to learn fast, small steps later to fine-tune.
-    scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=[cfg.lr_drop_step], gamma=0.1)
-
     losses: list[float] = []
-    start = time.time()
-    for i in range(cfg.steps):
+
+    if resume:
+        out = Path(cfg.out_dir)
+        if not (out / "model.pt").exists():
+            raise FileNotFoundError(f"no checkpoint to resume in {out}")
+        model.load_state_dict(torch.load(out / "model.pt", map_location=device))
+        losses = load_losses(cfg.out_dir)
+        if (out / "train_state.pt").exists():
+            state = torch.load(out / "train_state.pt", map_location=device, weights_only=False)
+            optimizer.load_state_dict(state["optimizer"])
+            rng.setstate(state["python_rng"])
+            torch.set_rng_state(state["torch_rng"].cpu())
+            if "mps_rng" in state and torch.backends.mps.is_available():
+                torch.mps.set_rng_state(state["mps_rng"].cpu())
+        else:
+            # Older checkpoint with weights and losses only: Adam restarts with an empty
+            # memory, and the random generators get a new seed derived from the step.
+            torch.manual_seed(cfg.seed + len(losses))
+            rng = random.Random(cfg.seed + len(losses))
+        print(f"Resuming {cfg.out_dir} from iteration {len(losses)}", flush=True)
+
+    start = len(losses)
+    start_time = time.time()
+    for i in range(start, cfg.steps):
+        for group in optimizer.param_groups:
+            group["lr"] = lr_at(i, cfg)
+
         # 1-2. Grow a batch of seeds for a random number of steps. A random length
         #      teaches the NCA to reach the target and *stay* there for a while,
         #      instead of hitting it only at one exact step.
@@ -121,17 +187,16 @@ def train(cfg: TrainConfig) -> list[float]:
         loss.backward()
         normalize_grads(model)
         optimizer.step()
-        scheduler.step()
 
         losses.append(loss.item())
         if cfg.log_every and (i + 1) % cfg.log_every == 0:
-            per_step = (time.time() - start) / (i + 1)
+            per_step = (time.time() - start_time) / (i + 1 - start)
             print(f"step {i + 1:5d}/{cfg.steps}  loss {loss.item():.5f}  "
-                  f"lr {scheduler.get_last_lr()[0]:.0e}  {per_step:.3f} s/step", flush=True)
+                  f"lr {lr_at(i, cfg):.0e}  {per_step:.3f} s/step", flush=True)
         if cfg.save_every and (i + 1) % cfg.save_every == 0:
-            save_run(model, cfg, losses)  # so an interrupted run is not lost
+            save_run(model, cfg, losses, optimizer, rng)  # so an interrupted run is not lost
 
-    save_run(model, cfg, losses)
+    save_run(model, cfg, losses, optimizer, rng)
     return losses
 
 
@@ -144,11 +209,16 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default=None)
     parser.add_argument("--out", default="runs/debug")
+    parser.add_argument("--resume", action="store_true",
+                        help="continue the run in --out with its saved configuration")
     args = parser.parse_args()
 
-    cfg = TrainConfig(targets=tuple(args.targets), steps=args.steps, batch=args.batch,
-                      lr=args.lr, seed=args.seed, device=args.device, out_dir=args.out)
-    train(cfg)
+    if args.resume:
+        train(load_config(args.out), resume=True)
+    else:
+        cfg = TrainConfig(targets=tuple(args.targets), steps=args.steps, batch=args.batch,
+                          lr=args.lr, seed=args.seed, device=args.device, out_dir=args.out)
+        train(cfg)
 
 
 if __name__ == "__main__":
