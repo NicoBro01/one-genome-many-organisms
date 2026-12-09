@@ -7,10 +7,15 @@ One training iteration:
   4. backpropagate the error through every step of the rollout;
   5. normalise each gradient and let Adam update the weights.
 
+With use_pool=True (Day 7) step 1 changes: the batch is taken from a pool of
+states grown in earlier iterations, and the results are put back in the pool.
+
 Run from the repository root, e.g.:
     uv run python -m nca.train --targets lizard --steps 8000 --out runs/growing
 and, after stopping it, continue with:
     uv run python -m nca.train --out runs/growing --resume
+A run with the sample pool:
+    uv run python -m nca.train --targets lizard --use-pool --out runs/persistent
 """
 
 import argparse
@@ -26,6 +31,7 @@ import torch.nn as nn
 
 from nca.data import load_targets
 from nca.model import NCA, make_seed
+from nca.pool import SamplePool
 
 
 @dataclass
@@ -43,6 +49,8 @@ class TrainConfig:
     device: str | None = None               # "mps", "cpu", ... (None = pick automatically)
     log_every: int = 100                    # print progress every N iterations (0 = never)
     save_every: int = 100                   # save a checkpoint every N iterations
+    use_pool: bool = False                  # train from a pool of earlier states (Day 7)
+    pool_size: int = 1024                   # number of states in the pool
 
 
 def get_device() -> torch.device:
@@ -70,15 +78,35 @@ def normalize_grads(model: nn.Module) -> None:
             p.grad /= p.grad.norm() + 1e-8  # + 1e-8 avoids dividing by zero
 
 
+def pool_batch(pool: SamplePool, batch: int, target: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Take a training batch from the pool: (pool indices, states).
+
+    The states are sorted from the worst (furthest from the target) to the best,
+    and the worst one is replaced by a fresh seed. So every batch still contains
+    one growth from scratch (the NCA must not forget how to grow), and a broken
+    state never stays in the pool for long.
+    """
+    idx, x = pool.sample(batch)
+    with torch.no_grad():  # only for sorting: no gradients needed
+        errors = ((x[:, :4] - target) ** 2).mean(dim=(1, 2, 3))  # one error per sample
+    order = errors.argsort(descending=True)
+    idx, x = idx[order], x[order]
+    x[0] = make_seed(1, size=x.shape[-1], channels=x.shape[1])[0].to(x.device)
+    return idx, x
+
+
 # ------------------------------------------------------------------ saving and loading
 
 
 def save_run(model: NCA, cfg: TrainConfig, losses: list[float],
-             optimizer: torch.optim.Optimizer | None = None, rng: random.Random | None = None) -> None:
+             optimizer: torch.optim.Optimizer | None = None, rng: random.Random | None = None,
+             pool: SamplePool | None = None) -> None:
     """Write everything needed to use the model, or to resume training, into cfg.out_dir.
 
     config.json, losses.csv, model.pt: the results (enough to use the trained model).
     train_state.pt: what resuming needs on top of that (iteration, Adam, random generators).
+    pool.pt: the sample pool, if the run uses one (~340 MB for 1024 states, so it is
+             kept in a separate file and never committed).
     """
     out = Path(cfg.out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -99,6 +127,8 @@ def save_run(model: NCA, cfg: TrainConfig, losses: list[float],
         if torch.backends.mps.is_available():
             state["mps_rng"] = torch.mps.get_rng_state()  # random numbers on the GPU (fire-rate coins)
         torch.save(state, out / "train_state.pt")
+    if pool is not None:
+        torch.save(pool.x.cpu(), out / "pool.pt")
 
 
 def load_config(out_dir: str) -> TrainConfig:
@@ -142,6 +172,8 @@ def train(cfg: TrainConfig, resume: bool = False) -> list[float]:
     model = NCA().to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     losses: list[float] = []
+    # The pool starts full of seeds; it fills up with grown states as training goes on.
+    pool = SamplePool(make_seed(cfg.pool_size).to(device)) if cfg.use_pool else None
 
     if resume:
         out = Path(cfg.out_dir)
@@ -161,6 +193,8 @@ def train(cfg: TrainConfig, resume: bool = False) -> list[float]:
             # memory, and the random generators get a new seed derived from the step.
             torch.manual_seed(cfg.seed + len(losses))
             rng = random.Random(cfg.seed + len(losses))
+        if pool is not None and (out / "pool.pt").exists():
+            pool.x = torch.load(out / "pool.pt", map_location=device)
         print(f"Resuming {cfg.out_dir} from iteration {len(losses)}", flush=True)
 
     start = len(losses)
@@ -169,10 +203,13 @@ def train(cfg: TrainConfig, resume: bool = False) -> list[float]:
         for group in optimizer.param_groups:
             group["lr"] = lr_at(i, cfg)
 
-        # 1-2. Grow a batch of seeds for a random number of steps. A random length
+        # 1-2. Grow a batch for a random number of steps. A random length
         #      teaches the NCA to reach the target and *stay* there for a while,
         #      instead of hitting it only at one exact step.
-        x = make_seed(cfg.batch).to(device)
+        if pool is not None:
+            idx, x = pool_batch(pool, cfg.batch, target)  # earlier states + one fresh seed
+        else:
+            x = make_seed(cfg.batch).to(device)           # always from scratch
         n_steps = rng.randint(*cfg.rollout)
         x = model(x, n_steps)
 
@@ -188,15 +225,18 @@ def train(cfg: TrainConfig, resume: bool = False) -> list[float]:
         normalize_grads(model)
         optimizer.step()
 
+        if pool is not None:
+            pool.commit(idx, x)  # the grown states go back into the pool for later iterations
+
         losses.append(loss.item())
         if cfg.log_every and (i + 1) % cfg.log_every == 0:
             per_step = (time.time() - start_time) / (i + 1 - start)
             print(f"step {i + 1:5d}/{cfg.steps}  loss {loss.item():.5f}  "
                   f"lr {lr_at(i, cfg):.0e}  {per_step:.3f} s/step", flush=True)
         if cfg.save_every and (i + 1) % cfg.save_every == 0:
-            save_run(model, cfg, losses, optimizer, rng)  # so an interrupted run is not lost
+            save_run(model, cfg, losses, optimizer, rng, pool)  # so an interrupted run is not lost
 
-    save_run(model, cfg, losses, optimizer, rng)
+    save_run(model, cfg, losses, optimizer, rng, pool)
     return losses
 
 
@@ -209,6 +249,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default=None)
     parser.add_argument("--out", default="runs/debug")
+    parser.add_argument("--use-pool", action="store_true", help="train from a sample pool")
     parser.add_argument("--resume", action="store_true",
                         help="continue the run in --out with its saved configuration")
     args = parser.parse_args()
@@ -217,7 +258,8 @@ def main() -> None:
         train(load_config(args.out), resume=True)
     else:
         cfg = TrainConfig(targets=tuple(args.targets), steps=args.steps, batch=args.batch,
-                          lr=args.lr, seed=args.seed, device=args.device, out_dir=args.out)
+                          lr=args.lr, seed=args.seed, device=args.device, out_dir=args.out,
+                          use_pool=args.use_pool)
         train(cfg)
 
 

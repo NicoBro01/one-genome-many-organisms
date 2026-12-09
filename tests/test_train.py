@@ -9,7 +9,10 @@ import pytest
 import torch
 
 import nca.train
-from nca.train import TrainConfig, get_device, load_run, lr_at, train
+from nca.data import load_target
+from nca.model import make_seed
+from nca.pool import SamplePool
+from nca.train import TrainConfig, get_device, load_run, lr_at, pool_batch, train
 
 
 def tiny_config(out_dir, **overrides) -> TrainConfig:
@@ -98,3 +101,40 @@ def test_lr_schedule():
     assert lr_at(0, cfg) == 2e-3
     assert lr_at(1999, cfg) == 2e-3
     assert lr_at(2000, cfg) == pytest.approx(2e-4)
+
+
+# ---------------------------------------------------------------- sample pool (Day 7)
+
+def test_pool_batch_puts_a_seed_first_and_sorts_by_loss():
+    # A pool with a mix of seeds and targets: after pool_batch the first sample
+    # is a fresh seed (it replaced the worst one) and the rest go from worst to best.
+    target = load_target("lizard")
+    grown = torch.zeros(1, 16, 72, 72)
+    grown[0, :4] = target
+    states = torch.cat([make_seed(5), grown.expand(5, -1, -1, -1)])
+    states[5:, :4] += torch.linspace(0.0, 0.4, 5).view(5, 1, 1, 1)  # increasingly wrong
+    pool = SamplePool(states)
+
+    idx, x = pool_batch(pool, 6, target)
+    assert torch.equal(x[0], make_seed(1)[0])
+    errors = ((x[1:, :4] - target) ** 2).mean(dim=(1, 2, 3))
+    assert torch.all(errors[:-1] >= errors[1:])  # descending: worst first
+
+
+def test_pool_training_saves_the_pool(tmp_path):
+    losses = train(tiny_config(tmp_path, steps=4, use_pool=True, pool_size=16))
+    assert len(losses) == 4
+    pool = torch.load(tmp_path / "pool.pt")
+    assert pool.shape == (16, 16, 72, 72)
+    # Some entries have been trained on and written back, so they are no longer seeds.
+    assert not torch.equal(pool, make_seed(16))
+
+
+def test_resume_with_pool_matches_uninterrupted_run(tmp_path):
+    # With a pool, resuming must also restore the pool, or the losses would differ.
+    settings = dict(lr_drop_step=4, save_every=3, use_pool=True, pool_size=16)
+    full = train(tiny_config(tmp_path / "full", steps=6, **settings))
+    part = tiny_config(tmp_path / "part", steps=3, **settings)
+    train(part)
+    resumed = train(replace(part, steps=6), resume=True)
+    assert resumed == full
