@@ -83,8 +83,11 @@ def save_gif(frames: list[np.ndarray], path: Path, fps: int = 20, scale: int = 4
 # ------------------------------------------------------------------ curves (Day 6)
 
 
-def plot_curves(curves: dict[str, list[float]], path: Path, ylabel: str, log: bool = True) -> None:
-    """Plot one or more curves (e.g. losses) against the iteration number and save as PNG.
+def plot_curves(curves: dict[str, list[float]], path: Path, ylabel: str, log: bool = True,
+                xlabel: str = "iteration", hlines: dict[str, float] | None = None) -> None:
+    """Plot one or more curves (e.g. losses) and save as PNG.
+
+    hlines: optional horizontal reference lines, {label: y value}, drawn dashed.
 
     With log=True the y axis is logarithmic: a loss going from 0.03 to 0.0001 spans
     more than two orders of magnitude, and on a linear axis everything after the first
@@ -94,13 +97,15 @@ def plot_curves(curves: dict[str, list[float]], path: Path, ylabel: str, log: bo
     ax = fig.subplots()
     for name, values in curves.items():
         ax.plot(values, label=name, linewidth=1)
+    for name, y in (hlines or {}).items():
+        ax.axhline(y, color="gray", linestyle="--", linewidth=1, label=name)
     if log:
         ax.set_yscale("log")
-    ax.set_xlabel("iteration")
+    ax.set_xlabel(xlabel)
     ax.set_ylabel(ylabel)
     ax.grid(True, which="major", alpha=0.3)
-    if len(curves) > 1:
-        ax.legend()
+    if len(curves) + len(hlines or {}) > 1:
+        ax.legend(fontsize=8)
     fig.tight_layout()
 
     path = Path(path)
