@@ -9,6 +9,8 @@ One training iteration:
 
 With use_pool=True (Day 7) step 1 changes: the batch is taken from a pool of
 states grown in earlier iterations, and the results are put back in the pool.
+With damage_n > 0 (Day 8) the best samples of each batch also get a disc erased,
+so the NCA learns to regenerate.
 
 Run from the repository root, e.g.:
     uv run python -m nca.train --targets lizard --steps 8000 --out runs/growing
@@ -16,6 +18,8 @@ and, after stopping it, continue with:
     uv run python -m nca.train --out runs/growing --resume
 A run with the sample pool:
     uv run python -m nca.train --targets lizard --use-pool --out runs/persistent
+and with damage:
+    uv run python -m nca.train --targets lizard --use-pool --damage-n 3 --out runs/regenerating
 """
 
 import argparse
@@ -31,7 +35,7 @@ import torch.nn as nn
 
 from nca.data import load_targets
 from nca.model import NCA, make_seed
-from nca.pool import SamplePool
+from nca.pool import SamplePool, damage
 
 
 @dataclass
@@ -51,6 +55,7 @@ class TrainConfig:
     save_every: int = 100                   # save a checkpoint every N iterations
     use_pool: bool = False                  # train from a pool of earlier states (Day 7)
     pool_size: int = 1024                   # number of states in the pool
+    damage_n: int = 0                       # samples per batch to damage (needs use_pool; Day 8)
 
 
 def get_device() -> torch.device:
@@ -78,13 +83,19 @@ def normalize_grads(model: nn.Module) -> None:
             p.grad /= p.grad.norm() + 1e-8  # + 1e-8 avoids dividing by zero
 
 
-def pool_batch(pool: SamplePool, batch: int, target: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def pool_batch(pool: SamplePool, batch: int, target: torch.Tensor,
+               damage_n: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
     """Take a training batch from the pool: (pool indices, states).
 
     The states are sorted from the worst (furthest from the target) to the best,
     and the worst one is replaced by a fresh seed. So every batch still contains
     one growth from scratch (the NCA must not forget how to grow), and a broken
     state never stays in the pool for long.
+
+    With damage_n > 0, the damage_n best states (the last ones) get a random disc
+    erased: the NCA has to regrow the missing part within the rollout. We damage the
+    best ones because they are complete organisms; damaging a half-grown or broken
+    state would teach little.
     """
     idx, x = pool.sample(batch)
     with torch.no_grad():  # only for sorting: no gradients needed
@@ -92,6 +103,8 @@ def pool_batch(pool: SamplePool, batch: int, target: torch.Tensor) -> tuple[torc
     order = errors.argsort(descending=True)
     idx, x = idx[order], x[order]
     x[0] = make_seed(1, size=x.shape[-1], channels=x.shape[1])[0].to(x.device)
+    if damage_n > 0:
+        x[-damage_n:] = damage(x[-damage_n:])
     return idx, x
 
 
@@ -207,7 +220,7 @@ def train(cfg: TrainConfig, resume: bool = False) -> list[float]:
         #      teaches the NCA to reach the target and *stay* there for a while,
         #      instead of hitting it only at one exact step.
         if pool is not None:
-            idx, x = pool_batch(pool, cfg.batch, target)  # earlier states + one fresh seed
+            idx, x = pool_batch(pool, cfg.batch, target, cfg.damage_n)  # earlier states + one seed
         else:
             x = make_seed(cfg.batch).to(device)           # always from scratch
         n_steps = rng.randint(*cfg.rollout)
@@ -250,16 +263,20 @@ def main() -> None:
     parser.add_argument("--device", default=None)
     parser.add_argument("--out", default="runs/debug")
     parser.add_argument("--use-pool", action="store_true", help="train from a sample pool")
+    parser.add_argument("--damage-n", type=int, default=0,
+                        help="damage this many samples per batch (needs --use-pool)")
     parser.add_argument("--resume", action="store_true",
                         help="continue the run in --out with its saved configuration")
     args = parser.parse_args()
 
+    if args.damage_n and not args.use_pool:
+        parser.error("--damage-n needs --use-pool (damage is applied to states from the pool)")
     if args.resume:
         train(load_config(args.out), resume=True)
     else:
         cfg = TrainConfig(targets=tuple(args.targets), steps=args.steps, batch=args.batch,
                           lr=args.lr, seed=args.seed, device=args.device, out_dir=args.out,
-                          use_pool=args.use_pool)
+                          use_pool=args.use_pool, damage_n=args.damage_n)
         train(cfg)
 
 

@@ -138,3 +138,21 @@ def test_resume_with_pool_matches_uninterrupted_run(tmp_path):
     train(part)
     resumed = train(replace(part, steps=6), resume=True)
     assert resumed == full
+
+
+def test_pool_batch_damages_only_the_best(tmp_path):
+    # With damage_n=3, the 3 best samples (the last after sorting) are damaged and
+    # the others are exactly what they would be without damage.
+    target = load_target("lizard")
+    states = torch.zeros(8, 16, 72, 72)
+    states[:, :4] = target
+    states[:, :4] += torch.linspace(0.0, 0.4, 8).view(8, 1, 1, 1)  # different errors
+
+    torch.manual_seed(0)
+    _, plain = pool_batch(SamplePool(states.clone()), 8, target)
+    torch.manual_seed(0)
+    _, damaged = pool_batch(SamplePool(states.clone()), 8, target, damage_n=3)
+
+    assert torch.equal(plain[:5], damaged[:5])
+    for i in range(5, 8):
+        assert not torch.equal(plain[i], damaged[i])

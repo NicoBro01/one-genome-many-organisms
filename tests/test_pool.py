@@ -1,8 +1,10 @@
 """Tests for the sample pool (src/nca/pool.py)."""
 
+import math
+
 import torch
 
-from nca.pool import SamplePool
+from nca.pool import SamplePool, damage
 
 
 def numbered_pool(n: int = 10) -> SamplePool:
@@ -46,3 +48,34 @@ def test_commit_writes_back():
     for i in range(len(pool)):
         expected = -1.0 if i in idx.tolist() else float(i)
         assert torch.all(pool.x[i] == expected)
+
+
+# ---------------------------------------------------------------- damage (Day 8)
+
+def test_damage_zeroes_inside_circle_only():
+    # Every cell is either untouched or completely erased (all 16 channels at 0),
+    # and some cells of each sample are erased while others are not.
+    x = torch.rand(4, 16, 72, 72) + 0.5  # all values > 0, so a 0 can only come from damage
+    y = damage(x, generator=torch.Generator().manual_seed(0))
+    erased = (y == 0).all(dim=1)  # [4, 72, 72]: cells with every channel at 0
+    unchanged = (y == x).all(dim=1)
+    assert torch.all(erased | unchanged)
+    for i in range(4):
+        assert erased[i].any() and unchanged[i].any()
+
+
+def test_damage_area_matches_radius():
+    # A fixed radius of 0.2 of the half-size (36 cells) is a circle of radius 7.2 cells:
+    # about pi * 7.2^2 = 163 erased cells. The circle always fits inside the grid
+    # (centre at most 18 cells from the middle, + 7.2 < 36).
+    x = torch.ones(8, 16, 72, 72)
+    y = damage(x, radius_range=(0.2, 0.2), generator=torch.Generator().manual_seed(0))
+    erased = (y == 0).all(dim=1).sum(dim=(1, 2)).float()
+    expected = math.pi * 7.2 ** 2
+    assert torch.all((erased - expected).abs() < 0.1 * expected)
+
+
+def test_damage_does_not_modify_its_input():
+    x = torch.ones(2, 16, 72, 72)
+    damage(x)
+    assert torch.all(x == 1)

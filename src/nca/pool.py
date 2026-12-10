@@ -4,6 +4,9 @@ Without a pool, every training rollout starts from a fresh seed, so the NCA only
 learns what to do during steps 0-96. With a pool, a rollout often starts from a
 state that has already been grown (and re-grown) many times: the NCA must then
 learn to *keep* the pattern, not only to reach it.
+
+damage() (Day 8) erases a random disc from a state: training on damaged states
+teaches the NCA to regrow missing parts.
 """
 
 import torch
@@ -33,3 +36,32 @@ class SamplePool:
     def commit(self, idx: torch.Tensor, x: torch.Tensor) -> None:
         """Write states back into the pool, in the slots they were sampled from."""
         self.x[idx] = x.detach()  # detach: the pool stores plain numbers, never gradients
+
+
+def damage(x: torch.Tensor, radius_range: tuple[float, float] = (0.1, 0.4),
+           generator: torch.Generator | None = None) -> torch.Tensor:
+    """Erase one random disc from each state of x [n, C, H, W]. Returns a new tensor.
+
+    Positions are measured on a grid running from -1 to 1 in both directions
+    (so 1 = half the grid = 36 cells on a 72x72 grid):
+      - the centre of the disc is uniform in [-0.5, 0.5], i.e. in the middle half
+        of the grid, where the organism is;
+      - the radius is uniform in radius_range: (0.1, 0.4) = from 3.6 to 14.4 cells.
+    Inside the disc every channel (colour, alpha and hidden) is set to 0: the cells
+    there are dead, exactly as if they had never grown.
+    """
+    n, _, h, w = x.shape
+    # Random numbers are drawn on the CPU (with `generator` if given, so tests are repeatable).
+    centre = torch.rand(n, 2, generator=generator) - 0.5   # [n, 2] in [-0.5, 0.5]
+    lo, hi = radius_range
+    radius = lo + (hi - lo) * torch.rand(n, generator=generator)   # [n]
+
+    # Coordinates of every cell on the [-1, 1] grid: ys is [h, 1], xs is [1, w].
+    ys = torch.linspace(-1.0, 1.0, h).view(h, 1)
+    xs = torch.linspace(-1.0, 1.0, w).view(1, w)
+    # Squared distance of every cell from each disc centre (broadcasting): [n, h, w].
+    dist2 = (xs - centre[:, 0].view(n, 1, 1)) ** 2 + (ys - centre[:, 1].view(n, 1, 1)) ** 2
+    inside = dist2 < radius.view(n, 1, 1) ** 2
+
+    keep = (~inside).unsqueeze(1).to(x.device, x.dtype)  # [n, 1, h, w]: 1 = keep, 0 = erase
+    return x * keep
