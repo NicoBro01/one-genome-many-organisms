@@ -11,6 +11,8 @@ With use_pool=True (Day 7) step 1 changes: the batch is taken from a pool of
 states grown in earlier iterations, and the results are put back in the pool.
 With damage_n > 0 (Day 8) the best samples of each batch also get a disc erased,
 so the NCA learns to regenerate.
+With several targets (Day 10) every sample has a label k and is compared with
+targets[k]; batches mix the organisms.
 
 Run from the repository root, e.g.:
     uv run python -m nca.train --targets lizard --steps 8000 --out runs/growing
@@ -42,7 +44,7 @@ from nca.pool import SamplePool, damage
 class TrainConfig:
     """Every setting of a training run, saved next to the weights so runs are reproducible."""
 
-    targets: tuple[str, ...] = ("lizard",)  # emoji to learn (one for now; several from Day 10)
+    targets: tuple[str, ...] = ("lizard",)  # emoji to learn; label k means targets[k]
     steps: int = 8000                       # number of training iterations
     batch: int = 8                          # rollouts per iteration
     rollout: tuple[int, int] = (64, 96)     # min / max NCA steps per rollout
@@ -83,29 +85,43 @@ def normalize_grads(model: nn.Module) -> None:
             p.grad /= p.grad.norm() + 1e-8  # + 1e-8 avoids dividing by zero
 
 
-def pool_batch(pool: SamplePool, batch: int, target: torch.Tensor,
-               damage_n: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
-    """Take a training batch from the pool: (pool indices, states).
+def batch_loss(x: torch.Tensor, targets: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    """Mean squared error of the RGBA channels, each state against its own target.
 
-    The states are sorted from the worst (furthest from the target) to the best,
-    and the worst one is replaced by a fresh seed. So every batch still contains
-    one growth from scratch (the NCA must not forget how to grow), and a broken
-    state never stays in the pool for long.
+    x: [n, C, H, W], targets: [K, 4, H, W], labels: [n] with values in 0..K-1.
+    targets[labels] picks one target per state: [n, 4, H, W].
+    The hidden channels are free: no target for them.
+    """
+    return ((x[:, :4] - targets[labels]) ** 2).mean()
+
+
+def pool_batch(pool: SamplePool, batch: int, targets: torch.Tensor,
+               damage_n: int = 0) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Take a training batch from the pool: (pool indices, states, labels).
+
+    The states are sorted from the worst (furthest from their own target) to the best,
+    and the worst one is replaced by a fresh seed. So every batch still contains one
+    growth from scratch (the NCA must not forget how to grow), and a broken state never
+    stays in the pool for long.
+
+    The seed keeps the label of the state it replaces, so the number of states per
+    organism never changes. With a random label the hardest organism, which is replaced
+    most often, would slowly disappear from the pool.
 
     With damage_n > 0, the damage_n best states (the last ones) get a random disc
     erased: the NCA has to regrow the missing part within the rollout. We damage the
     best ones because they are complete organisms; damaging a half-grown or broken
     state would teach little.
     """
-    idx, x = pool.sample(batch)
+    idx, x, labels = pool.sample(batch)
     with torch.no_grad():  # only for sorting: no gradients needed
-        errors = ((x[:, :4] - target) ** 2).mean(dim=(1, 2, 3))  # one error per sample
+        errors = ((x[:, :4] - targets[labels]) ** 2).mean(dim=(1, 2, 3))  # one error per sample
     order = errors.argsort(descending=True)
-    idx, x = idx[order], x[order]
+    idx, x, labels = idx[order], x[order], labels[order]  # the same order for all three
     x[0] = make_seed(1, size=x.shape[-1], channels=x.shape[1])[0].to(x.device)
     if damage_n > 0:
         x[-damage_n:] = damage(x[-damage_n:])
-    return idx, x
+    return idx, x, labels
 
 
 # ------------------------------------------------------------------ saving and loading
@@ -118,8 +134,8 @@ def save_run(model: NCA, cfg: TrainConfig, losses: list[float],
 
     config.json, losses.csv, model.pt: the results (enough to use the trained model).
     train_state.pt: what resuming needs on top of that (iteration, Adam, random generators).
-    pool.pt: the sample pool, if the run uses one (~340 MB for 1024 states, so it is
-             kept in a separate file and never committed).
+    pool.pt: the sample pool (states and labels), if the run uses one (~340 MB for
+             1024 states, so it is kept in a separate file and never committed).
     """
     out = Path(cfg.out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -141,7 +157,7 @@ def save_run(model: NCA, cfg: TrainConfig, losses: list[float],
             state["mps_rng"] = torch.mps.get_rng_state()  # random numbers on the GPU (fire-rate coins)
         torch.save(state, out / "train_state.pt")
     if pool is not None:
-        torch.save(pool.x.cpu(), out / "pool.pt")
+        torch.save({"x": pool.x.cpu(), "labels": pool.labels.cpu()}, out / "pool.pt")
 
 
 def load_config(out_dir: str) -> TrainConfig:
@@ -180,13 +196,17 @@ def train(cfg: TrainConfig, resume: bool = False) -> list[float]:
     rng = random.Random(cfg.seed)
 
     device = torch.device(cfg.device) if cfg.device else get_device()
-    target = load_targets(list(cfg.targets))[0].to(device)  # [4, 72, 72]
+    targets = load_targets(list(cfg.targets)).to(device)  # [K, 4, 72, 72]
+    k = len(targets)
 
     model = NCA().to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     losses: list[float] = []
-    # The pool starts full of seeds; it fills up with grown states as training goes on.
-    pool = SamplePool(make_seed(cfg.pool_size).to(device)) if cfg.use_pool else None
+    # The pool starts full of seeds, labelled 0, 1, ..., K-1, 0, 1, ... (the same number
+    # for every target); it fills up with grown states as training goes on.
+    pool = None
+    if cfg.use_pool:
+        pool = SamplePool(make_seed(cfg.pool_size).to(device), labels=torch.arange(cfg.pool_size) % k)
 
     if resume:
         out = Path(cfg.out_dir)
@@ -207,7 +227,11 @@ def train(cfg: TrainConfig, resume: bool = False) -> list[float]:
             torch.manual_seed(cfg.seed + len(losses))
             rng = random.Random(cfg.seed + len(losses))
         if pool is not None and (out / "pool.pt").exists():
-            pool.x = torch.load(out / "pool.pt", map_location=device)
+            saved = torch.load(out / "pool.pt", map_location=device)
+            if isinstance(saved, dict):
+                pool.x, pool.labels = saved["x"], saved["labels"]
+            else:
+                pool.x = saved  # pool saved before Day 10: states only, single target
         print(f"Resuming {cfg.out_dir} from iteration {len(losses)}", flush=True)
 
     start = len(losses)
@@ -220,15 +244,16 @@ def train(cfg: TrainConfig, resume: bool = False) -> list[float]:
         #      teaches the NCA to reach the target and *stay* there for a while,
         #      instead of hitting it only at one exact step.
         if pool is not None:
-            idx, x = pool_batch(pool, cfg.batch, target, cfg.damage_n)  # earlier states + one seed
+            idx, x, labels = pool_batch(pool, cfg.batch, targets, cfg.damage_n)  # earlier states + one seed
         else:
-            x = make_seed(cfg.batch).to(device)           # always from scratch
+            x = make_seed(cfg.batch).to(device)                      # always from scratch
+            labels = torch.randint(k, (cfg.batch,)).to(device)       # a random organism each
         n_steps = rng.randint(*cfg.rollout)
         x = model(x, n_steps)
 
-        # 3. Error: mean squared difference between the RGBA channels and the target.
-        #    The hidden channels are free: no target for them.
-        loss = ((x[:, :4] - target) ** 2).mean()
+        # 3. Error: mean squared difference between the RGBA channels and each
+        #    sample's own target.
+        loss = batch_loss(x, targets, labels)
         if not torch.isfinite(loss):
             raise RuntimeError(f"loss is NaN at step {i}")
 
@@ -239,7 +264,7 @@ def train(cfg: TrainConfig, resume: bool = False) -> list[float]:
         optimizer.step()
 
         if pool is not None:
-            pool.commit(idx, x)  # the grown states go back into the pool for later iterations
+            pool.commit(idx, x, labels)  # the grown states go back into the pool for later iterations
 
         losses.append(loss.item())
         if cfg.log_every and (i + 1) % cfg.log_every == 0:

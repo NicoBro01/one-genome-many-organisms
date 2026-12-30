@@ -15,27 +15,42 @@ import torch
 class SamplePool:
     """A fixed-size collection of NCA states [N, C, H, W] to train from.
 
+    Each entry also has a label: the index k of the target it must become
+    (with a single target every label is 0).
+
     Training repeatedly does:
-        idx, x = pool.sample(batch)   # take some states out (a copy)
+        idx, x, labels = pool.sample(batch)   # take some states out (a copy)
         x = ...run the NCA on x...
-        pool.commit(idx, x)           # put the results back in the same slots
+        pool.commit(idx, x, labels)           # put the results back in the same slots
     """
 
-    def __init__(self, x: torch.Tensor):
+    def __init__(self, x: torch.Tensor, labels: torch.Tensor | None = None):
         self.x = x
+        if labels is None:
+            labels = torch.zeros(x.shape[0], dtype=torch.long)
+        self.labels = labels.to(x.device)
 
     def __len__(self) -> int:
         return self.x.shape[0]
 
-    def sample(self, batch: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """Pick `batch` different entries at random. Returns (their indices, a copy of them)."""
+    def sample(self, batch: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Pick `batch` different entries at random.
+
+        Returns (their indices, a copy of the states, their labels).
+        """
         # randperm shuffles 0..N-1; taking the first `batch` gives distinct indices.
         idx = torch.randperm(len(self))[:batch].to(self.x.device)
-        return idx, self.x[idx]  # indexing with a tensor of indices makes a copy
+        return idx, self.x[idx], self.labels[idx]  # indexing with a tensor of indices makes a copy
 
-    def commit(self, idx: torch.Tensor, x: torch.Tensor) -> None:
-        """Write states back into the pool, in the slots they were sampled from."""
+    def commit(self, idx: torch.Tensor, x: torch.Tensor, labels: torch.Tensor | None = None) -> None:
+        """Write states (and, if given, their labels) back into the slots they came from.
+
+        Labels can change: the slot whose state was replaced by a new seed may now
+        hold a different organism.
+        """
         self.x[idx] = x.detach()  # detach: the pool stores plain numbers, never gradients
+        if labels is not None:
+            self.labels[idx] = labels
 
 
 def damage(x: torch.Tensor, radius_range: tuple[float, float] = (0.1, 0.4),

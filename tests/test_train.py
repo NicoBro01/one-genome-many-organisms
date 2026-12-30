@@ -9,10 +9,10 @@ import pytest
 import torch
 
 import nca.train
-from nca.data import load_target
+from nca.data import load_target, load_targets
 from nca.model import make_seed
 from nca.pool import SamplePool
-from nca.train import TrainConfig, get_device, load_run, lr_at, pool_batch, train
+from nca.train import TrainConfig, batch_loss, get_device, load_run, lr_at, pool_batch, train
 
 
 def tiny_config(out_dir, **overrides) -> TrainConfig:
@@ -115,7 +115,7 @@ def test_pool_batch_puts_a_seed_first_and_sorts_by_loss():
     states[5:, :4] += torch.linspace(0.0, 0.4, 5).view(5, 1, 1, 1)  # increasingly wrong
     pool = SamplePool(states)
 
-    idx, x = pool_batch(pool, 6, target)
+    idx, x, labels = pool_batch(pool, 6, target[None])  # one target: [1, 4, H, W]
     assert torch.equal(x[0], make_seed(1)[0])
     errors = ((x[1:, :4] - target) ** 2).mean(dim=(1, 2, 3))
     assert torch.all(errors[:-1] >= errors[1:])  # descending: worst first
@@ -124,7 +124,7 @@ def test_pool_batch_puts_a_seed_first_and_sorts_by_loss():
 def test_pool_training_saves_the_pool(tmp_path):
     losses = train(tiny_config(tmp_path, steps=4, use_pool=True, pool_size=16))
     assert len(losses) == 4
-    pool = torch.load(tmp_path / "pool.pt")
+    pool = torch.load(tmp_path / "pool.pt")["x"]
     assert pool.shape == (16, 16, 72, 72)
     # Some entries have been trained on and written back, so they are no longer seeds.
     assert not torch.equal(pool, make_seed(16))
@@ -149,10 +149,70 @@ def test_pool_batch_damages_only_the_best(tmp_path):
     states[:, :4] += torch.linspace(0.0, 0.4, 8).view(8, 1, 1, 1)  # different errors
 
     torch.manual_seed(0)
-    _, plain = pool_batch(SamplePool(states.clone()), 8, target)
+    _, plain, _ = pool_batch(SamplePool(states.clone()), 8, target[None])
     torch.manual_seed(0)
-    _, damaged = pool_batch(SamplePool(states.clone()), 8, target, damage_n=3)
+    _, damaged, _ = pool_batch(SamplePool(states.clone()), 8, target[None], damage_n=3)
 
     assert torch.equal(plain[:5], damaged[:5])
     for i in range(5, 8):
         assert not torch.equal(plain[i], damaged[i])
+
+
+# ---------------------------------------------------------------- many targets (Day 10)
+
+NAMES = ("lizard", "butterfly", "mushroom", "octopus")
+
+
+def test_multi_target_batch_uses_own_targets():
+    # Each state is compared with the target of its own label.
+    targets = load_targets(list(NAMES))
+    x = torch.zeros(4, 16, 72, 72)
+    x[:, :4] = targets[[2, 0, 3, 1]]          # mushroom, lizard, octopus, butterfly
+    right = torch.tensor([2, 0, 3, 1])
+    wrong = torch.tensor([0, 1, 2, 3])
+    assert batch_loss(x, targets, right) == 0
+    assert batch_loss(x, targets, wrong) > 0
+
+
+def test_pool_batch_keeps_labels_with_their_states():
+    # Sorting must move each label together with its state, and the new seed
+    # inherits the label of the state it replaces.
+    targets = load_targets(list(NAMES))
+    labels = torch.tensor([0, 1, 2, 3, 0, 1, 2, 3])
+    states = torch.zeros(8, 16, 72, 72)
+    states[:, :4] = targets[labels] + torch.linspace(0.0, 0.3, 8).view(8, 1, 1, 1)
+    pool = SamplePool(states, labels=labels.clone())
+
+    idx, x, lab = pool_batch(pool, 8, targets)
+    assert torch.equal(lab, labels[idx])                   # every slot kept its own label
+    errors = ((x[1:, :4] - targets[lab[1:]]) ** 2).mean(dim=(1, 2, 3))
+    assert torch.all(errors[:-1] >= errors[1:])            # still worst first
+
+
+def test_pool_stays_balanced_when_one_target_is_harder():
+    # A blind rule grows the same blob whatever the label, so the targets far from
+    # that blob are always the worst of the batch. They must not leave the pool.
+    targets = load_targets(list(NAMES))
+    pool = SamplePool(make_seed(32), labels=torch.arange(32) % 4)
+    blob = torch.zeros(8, 16, 72, 72)
+    blob[:, :4] = targets.mean(dim=0)
+    torch.manual_seed(0)
+    for _ in range(200):
+        idx, _, labels = pool_batch(pool, 8, targets)
+        pool.commit(idx, blob, labels)
+    assert torch.bincount(pool.labels, minlength=4).tolist() == [8, 8, 8, 8]
+
+
+def test_multi_target_pool_starts_balanced(tmp_path):
+    # The pool starts with the same number of seeds for every target, and
+    # labels are saved with the pool.
+    train(tiny_config(tmp_path, steps=1, targets=NAMES, use_pool=True, pool_size=16))
+    saved = torch.load(tmp_path / "pool.pt")
+    assert saved["x"].shape == (16, 16, 72, 72)
+    counts = torch.bincount(saved["labels"], minlength=4)
+    assert counts.tolist() == [4, 4, 4, 4]
+
+
+def test_multi_target_training_runs_without_pool(tmp_path):
+    losses = train(tiny_config(tmp_path, steps=3, targets=NAMES))
+    assert len(losses) == 3
