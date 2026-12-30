@@ -13,6 +13,8 @@ With damage_n > 0 (Day 8) the best samples of each batch also get a disc erased,
 so the NCA learns to regenerate.
 With several targets (Day 10) every sample has a label k and is compared with
 targets[k]; batches mix the organisms.
+With variant="global" (Day 11) the label also selects a genome, D learned numbers given
+to every cell: the only thing that tells the rule which organism to build.
 
 Run from the repository root, e.g.:
     uv run python -m nca.train --targets lizard --steps 8000 --out runs/growing
@@ -22,6 +24,9 @@ A run with the sample pool:
     uv run python -m nca.train --targets lizard --use-pool --out runs/persistent
 and with damage:
     uv run python -m nca.train --targets lizard --use-pool --damage-n 3 --out runs/regenerating
+Four organisms with a global genome:
+    uv run python -m nca.train --targets lizard butterfly mushroom octopus \\
+        --variant global --use-pool --damage-n 3 --out runs/g3_global
 """
 
 import argparse
@@ -36,7 +41,7 @@ import torch
 import torch.nn as nn
 
 from nca.data import load_targets
-from nca.model import NCA, make_seed
+from nca.model import NCA, VARIANTS, broadcast_genome, make_seed
 from nca.pool import SamplePool, damage
 
 
@@ -58,6 +63,8 @@ class TrainConfig:
     use_pool: bool = False                  # train from a pool of earlier states (Day 7)
     pool_size: int = 1024                   # number of states in the pool
     damage_n: int = 0                       # samples per batch to damage (needs use_pool; Day 8)
+    variant: str = "none"                   # how the genome reaches the cells, see NCA (Day 11)
+    genome_dim: int = 8                     # numbers per genome (unused when variant is "none")
 
 
 def get_device() -> torch.device:
@@ -175,11 +182,17 @@ def load_losses(out_dir: str) -> list[float]:
         return [float(row["loss"]) for row in csv.DictReader(f)]
 
 
+def build_model(cfg: TrainConfig) -> NCA:
+    """A new, untrained model of the kind described by cfg, with one genome per target."""
+    return NCA(variant=cfg.variant, num_genomes=len(cfg.targets), genome_dim=cfg.genome_dim)
+
+
 def load_run(out_dir: str) -> tuple[NCA, TrainConfig]:
     """Load a trained model (on the CPU) and its configuration from a run folder."""
-    model = NCA()
+    cfg = load_config(out_dir)
+    model = build_model(cfg)
     model.load_state_dict(torch.load(Path(out_dir) / "model.pt", map_location="cpu"))
-    return model, load_config(out_dir)
+    return model, cfg
 
 
 # ------------------------------------------------------------------ training
@@ -199,7 +212,7 @@ def train(cfg: TrainConfig, resume: bool = False) -> list[float]:
     targets = load_targets(list(cfg.targets)).to(device)  # [K, 4, 72, 72]
     k = len(targets)
 
-    model = NCA().to(device)
+    model = build_model(cfg).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     losses: list[float] = []
     # The pool starts full of seeds, labelled 0, 1, ..., K-1, 0, 1, ... (the same number
@@ -249,7 +262,10 @@ def train(cfg: TrainConfig, resume: bool = False) -> list[float]:
             x = make_seed(cfg.batch).to(device)                      # always from scratch
             labels = torch.randint(k, (cfg.batch,)).to(device)       # a random organism each
         n_steps = rng.randint(*cfg.rollout)
-        x = model(x, n_steps)
+        g = None
+        if cfg.variant == "global":
+            g = broadcast_genome(model.genome(labels), x.shape[-1])  # each sample's own genome
+        x = model(x, n_steps, g)
 
         # 3. Error: mean squared difference between the RGBA channels and each
         #    sample's own target.
@@ -290,6 +306,8 @@ def main() -> None:
     parser.add_argument("--use-pool", action="store_true", help="train from a sample pool")
     parser.add_argument("--damage-n", type=int, default=0,
                         help="damage this many samples per batch (needs --use-pool)")
+    parser.add_argument("--variant", choices=VARIANTS, default="none",
+                        help="how the genome reaches the cells")
     parser.add_argument("--resume", action="store_true",
                         help="continue the run in --out with its saved configuration")
     args = parser.parse_args()
@@ -301,7 +319,8 @@ def main() -> None:
     else:
         cfg = TrainConfig(targets=tuple(args.targets), steps=args.steps, batch=args.batch,
                           lr=args.lr, seed=args.seed, device=args.device, out_dir=args.out,
-                          use_pool=args.use_pool, damage_n=args.damage_n)
+                          use_pool=args.use_pool, damage_n=args.damage_n,
+                          variant=args.variant)
         train(cfg)
 
 

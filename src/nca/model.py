@@ -87,6 +87,24 @@ def alive_mask(x: torch.Tensor) -> torch.Tensor:
     return F.max_pool2d(alpha, kernel_size=3, stride=1, padding=1) > ALIVE_THRESHOLD
 
 
+# ------------------------------------------------------------------ the genome
+
+VARIANTS = ("none", "global")  # how the genome reaches the cells ("none": no genome)
+
+
+def broadcast_genome(g: torch.Tensor, size: int) -> torch.Tensor:
+    """Give every cell of the grid a copy of its organism's genome.
+
+    g: [n, D] -> [n, D, size, size]. expand() does not copy the numbers in memory:
+    every cell points at the same D values.
+
+    The model takes a map (one genome per cell) rather than one genome per organism,
+    so that later a grid can also hold cells with different genomes (chimeras).
+    """
+    n, d = g.shape
+    return g.view(n, d, 1, 1).expand(n, d, size, size)
+
+
 # ------------------------------------------------------------------ the update rule
 
 
@@ -96,18 +114,30 @@ class NCA(nn.Module):
     At each step every cell perceives its neighbourhood (48 numbers), the rule
     turns that into a change of its own state (16 numbers), a random half of the
     cells apply the change, and cells left without mature neighbours die.
+
+    Variants:
+        "none"  : no genome; the rule only sees the perception (48 inputs).
+        "global": every cell also reads its organism's genome, D learned numbers that
+                  come from outside and never change during growth (48 + D inputs).
     """
 
-    def __init__(self, channels: int = CHANNELS, hidden: int = 128, fire_rate: float = 0.5):
+    def __init__(self, channels: int = CHANNELS, hidden: int = 128, fire_rate: float = 0.5,
+                 variant: str = "none", num_genomes: int = 0, genome_dim: int = 8):
         super().__init__()
+        if variant not in VARIANTS:
+            raise ValueError(f"unknown variant {variant!r}, expected one of {VARIANTS}")
+        if variant != "none" and num_genomes < 1:
+            raise ValueError(f"variant {variant!r} needs num_genomes >= 1")
         self.channels = channels
         self.fire_rate = fire_rate
+        self.variant = variant
+        inputs = 3 * channels + (genome_dim if variant == "global" else 0)
 
         # The rule is a tiny 2-layer network applied to every cell independently.
         # A 1x1 convolution is exactly that: it looks at one cell at a time (no
         # neighbours) and applies the same weights everywhere on the grid.
         self.rule = nn.Sequential(
-            nn.Conv2d(3 * channels, hidden, kernel_size=1),               # 48 -> 128
+            nn.Conv2d(inputs, hidden, kernel_size=1),                     # 48 (+ D) -> 128
             nn.ReLU(),
             nn.Conv2d(hidden, channels, kernel_size=1, bias=False),       # 128 -> 16
         )
@@ -117,12 +147,33 @@ class NCA(nn.Module):
         # useful changes, instead of first undoing random chaos.
         nn.init.zeros_(self.rule[-1].weight)
 
-    def step(self, x: torch.Tensor) -> torch.Tensor:
-        """One update of the whole grid. x: [n, C, H, W] -> [n, C, H, W]."""
+        # The genomes: a table with one row of D numbers per organism. nn.Embedding is
+        # just that table, stored as a parameter: it starts random (normal, std 1) and
+        # is trained by the same gradients as the rule.
+        if variant != "none":
+            self.genomes = nn.Embedding(num_genomes, genome_dim)
+
+    def genome(self, k: torch.Tensor) -> torch.Tensor:
+        """The genomes of organisms k: [n] integers -> [n, D]."""
+        return self.genomes(k)
+
+    def step(self, x: torch.Tensor, g: torch.Tensor | None = None) -> torch.Tensor:
+        """One update of the whole grid. x: [n, C, H, W] -> [n, C, H, W].
+
+        g: [n, D, H, W], the genome read by each cell (see broadcast_genome); required
+        by the "global" variant and refused by "none".
+        """
+        if self.variant == "global" and g is None:
+            raise ValueError('the "global" variant needs a genome map g')
+        if self.variant == "none" and g is not None:
+            raise ValueError("this model has no genome: g must be None")
         pre_alive = alive_mask(x)
 
         # 1. Perceive and decide: dx is how much each cell wants to change.
-        dx = self.rule(perceive(x))
+        y = perceive(x)
+        if g is not None:
+            y = torch.cat([y, g], dim=1)  # [n, 3C + D, H, W]: the genome as extra inputs
+        dx = self.rule(y)
 
         # 2. Stochastic update: each cell flips a coin and applies dx only with
         #    probability fire_rate. One coin per cell (shape [n, 1, H, W]), shared
@@ -135,10 +186,10 @@ class NCA(nn.Module):
         post_alive = alive_mask(x)
         return x * (pre_alive & post_alive)
 
-    def forward(self, x: torch.Tensor, steps: int) -> torch.Tensor:
-        """Run the automaton for a number of steps."""
+    def forward(self, x: torch.Tensor, steps: int, g: torch.Tensor | None = None) -> torch.Tensor:
+        """Run the automaton for a number of steps (the genome g stays the same throughout)."""
         for _ in range(steps):
-            x = self.step(x)
+            x = self.step(x, g)
         return x
 
 
@@ -150,7 +201,7 @@ def rollout(model: NCA, x: torch.Tensor, steps: int, every: int = 1, **kw) -> li
     """Run the automaton only to *look* at it, keeping a snapshot every `every` steps.
 
     Returns the states at steps 0, every, 2*every, ..., steps (copied to the CPU).
-    Extra keyword arguments are passed on to model.step (used later for genomes).
+    Extra keyword arguments are passed on to model.step (e.g. g=... for genomes).
 
     @torch.no_grad() switches off gradient tracking for the whole function. During
     training PyTorch must remember every intermediate state to backpropagate through

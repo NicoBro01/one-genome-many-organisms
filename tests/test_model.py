@@ -1,8 +1,10 @@
 """Tests for the building blocks of the NCA model (src/nca/model.py)."""
 
+import pytest
 import torch
 
-from nca.model import ALIVE_THRESHOLD, CHANNELS, NCA, alive_mask, make_seed, perceive, rollout
+from nca.model import (ALIVE_THRESHOLD, CHANNELS, NCA, alive_mask, broadcast_genome, make_seed,
+                       perceive, rollout)
 
 
 # ---------------------------------------------------------------- seed
@@ -192,3 +194,71 @@ def test_rollout_first_state_is_the_input():
     states = rollout(model, x, steps=10, every=5)
     assert len(states) == 3  # steps 0, 5, 10
     assert torch.equal(states[0], x)
+
+
+# ---------------------------------------------------------------- G3: global genome (Day 11)
+
+def global_nca(**kw) -> NCA:
+    return NCA(variant="global", num_genomes=4, genome_dim=8, **kw)
+
+
+def test_global_variant_first_layer_inputs():
+    # Each cell now reads 48 perception values + 8 genome values.
+    model = global_nca()
+    assert model.rule[0].in_channels == 48 + 8 == 56
+    # Extra parameters: 8 inputs x 128 outputs in the first layer + a 4 x 8 genome table.
+    assert sum(p.numel() for p in model.parameters()) == 8320 + 8 * 128 + 4 * 8 == 9376
+
+
+def test_no_genome_variant_is_unchanged():
+    # The default model has no genome table, so the Day 5-10 checkpoints still load.
+    assert set(NCA().state_dict()) == {"rule.0.weight", "rule.0.bias", "rule.2.weight"}
+
+
+def test_broadcast_genome_repeats_it_in_every_cell():
+    g = torch.arange(6.0).view(2, 3)
+    m = broadcast_genome(g, 5)
+    assert m.shape == (2, 3, 5, 5)
+    assert torch.equal(m[:, :, 0, 0], g) and torch.equal(m[:, :, 4, 2], g)
+
+
+def test_genome_looks_up_labels():
+    model = global_nca()
+    g = model.genome(torch.tensor([2, 0, 2]))
+    assert g.shape == (3, 8)
+    assert torch.equal(g[0], model.genomes.weight[2]) and torch.equal(g[0], g[2])
+
+
+def test_global_requires_genome_map():
+    with pytest.raises(ValueError, match="genome"):
+        global_nca().step(make_seed(1, size=16))
+
+
+def test_no_genome_variant_rejects_genome_map():
+    # Silently ignoring the genome would make an experiment look fine and mean nothing.
+    with pytest.raises(ValueError, match="genome"):
+        NCA().step(make_seed(1, size=16), torch.zeros(1, 8, 16, 16))
+
+
+def test_unknown_variant_raises():
+    with pytest.raises(ValueError, match="variant"):
+        NCA(variant="banana", num_genomes=4)
+
+
+def test_global_different_genomes_differ():
+    # Same seeds, same weights, no coin flips: only the genome can make a difference.
+    model = random_rule(global_nca(fire_rate=1.0))
+    seeds = make_seed(3, size=24)
+    g = broadcast_genome(model.genome(torch.tensor([0, 1, 0])), 24)
+    out = model(seeds, 5, g)
+    assert not torch.allclose(out[0], out[1])
+    assert torch.allclose(out[0], out[2])
+
+
+def test_rollout_passes_the_genome():
+    model = random_rule(global_nca(fire_rate=1.0))
+    g = broadcast_genome(model.genome(torch.tensor([1])), 24)
+    states = rollout(model, make_seed(1, size=24), 5, g=g)
+    with torch.no_grad():  # like rollout: with gradients on, rounding differs by ~1e-7
+        expected = model(make_seed(1, size=24), 5, g)
+    assert torch.equal(states[-1], expected)

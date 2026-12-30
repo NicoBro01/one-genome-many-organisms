@@ -3,6 +3,7 @@
 All runs here are tiny and on the CPU, so the whole file takes a few seconds.
 """
 
+import json
 from dataclasses import replace
 
 import pytest
@@ -216,3 +217,36 @@ def test_multi_target_pool_starts_balanced(tmp_path):
 def test_multi_target_training_runs_without_pool(tmp_path):
     losses = train(tiny_config(tmp_path, steps=3, targets=NAMES))
     assert len(losses) == 3
+
+
+# ---------------------------------------------------------------- G3: global genome (Day 11)
+
+def test_global_training_learns_the_genomes(tmp_path):
+    # The genome table is trained together with the rule, and load_run rebuilds it.
+    cfg = tiny_config(tmp_path, steps=0, targets=NAMES, variant="global")
+    train(cfg)
+    before = load_run(str(tmp_path))[0].genomes.weight.detach().clone()
+    train(replace(cfg, steps=5))
+    model, loaded = load_run(str(tmp_path))
+    assert loaded.variant == "global"
+    assert model.genomes.weight.shape == (4, 8)
+    assert not torch.equal(model.genomes.weight, before)
+
+
+def test_resume_global_matches_uninterrupted_run(tmp_path):
+    settings = dict(targets=NAMES, variant="global", use_pool=True, pool_size=16, damage_n=1)
+    full = train(tiny_config(tmp_path / "full", steps=6, **settings))
+    train(tiny_config(tmp_path / "split", steps=3, **settings))
+    resumed = train(tiny_config(tmp_path / "split", steps=6, **settings), resume=True)
+    assert resumed == full
+
+
+def test_config_saved_before_genomes_still_loads(tmp_path):
+    # Older config.json files have no "variant": they must load as the no-genome model.
+    train(tiny_config(tmp_path, steps=1))
+    path = tmp_path / "config.json"
+    settings = json.loads(path.read_text())
+    del settings["variant"], settings["genome_dim"]
+    path.write_text(json.dumps(settings))
+    model, cfg = load_run(str(tmp_path))
+    assert cfg.variant == "none" and model.variant == "none"
