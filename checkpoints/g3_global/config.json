@@ -1,0 +1,26 @@
+{
+  "targets": [
+    "lizard",
+    "butterfly",
+    "mushroom",
+    "octopus"
+  ],
+  "steps": 8000,
+  "batch": 8,
+  "rollout": [
+    64,
+    96
+  ],
+  "lr": 0.002,
+  "lr_drop_step": 2000,
+  "seed": 0,
+  "out_dir": "runs/g3_global",
+  "device": null,
+  "log_every": 100,
+  "save_every": 100,
+  "use_pool": true,
+  "pool_size": 1024,
+  "damage_n": 3,
+  "variant": "global",
+  "genome_dim": 8
+}

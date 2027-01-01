@@ -300,6 +300,8 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=8000)
     parser.add_argument("--batch", type=int, default=8)
     parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--lr-drop-step", type=int, default=2000,
+                        help="iteration at which the learning rate is divided by 10")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default=None)
     parser.add_argument("--out", default="runs/debug")
@@ -318,9 +320,9 @@ def main() -> None:
         train(load_config(args.out), resume=True)
     else:
         cfg = TrainConfig(targets=tuple(args.targets), steps=args.steps, batch=args.batch,
-                          lr=args.lr, seed=args.seed, device=args.device, out_dir=args.out,
-                          use_pool=args.use_pool, damage_n=args.damage_n,
-                          variant=args.variant)
+                          lr=args.lr, lr_drop_step=args.lr_drop_step, seed=args.seed,
+                          device=args.device, out_dir=args.out, use_pool=args.use_pool,
+                          damage_n=args.damage_n, variant=args.variant)
         train(cfg)
 
 

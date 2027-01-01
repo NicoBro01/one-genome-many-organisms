@@ -1,0 +1,137 @@
+[
+  {
+    "t": 0.0,
+    "mse_a": 0.005410459358245134,
+    "mse_b": 0.05296732112765312,
+    "mass": 911.39306640625,
+    "change": 1.2067317584296688e-05,
+    "viable": 4,
+    "n": 4,
+    "nearest": [
+      "mushroom",
+      "mushroom",
+      "mushroom",
+      "mushroom"
+    ]
+  },
+  {
+    "t": 0.125,
+    "mse_a": 0.006655449979007244,
+    "mse_b": 0.049783915281295776,
+    "mass": 910.413330078125,
+    "change": 5.399028850661125e-06,
+    "viable": 4,
+    "n": 4,
+    "nearest": [
+      "mushroom",
+      "mushroom",
+      "mushroom",
+      "mushroom"
+    ]
+  },
+  {
+    "t": 0.25,
+    "mse_a": 0.02084989845752716,
+    "mse_b": 0.055546633899211884,
+    "mass": 1070.9940185546875,
+    "change": 4.973139766661916e-06,
+    "viable": 3,
+    "n": 4,
+    "nearest": [
+      "mushroom",
+      "mushroom",
+      "mushroom",
+      "mushroom"
+    ]
+  },
+  {
+    "t": 0.375,
+    "mse_a": 0.027493296191096306,
+    "mse_b": 0.05390394479036331,
+    "mass": 1093.9521484375,
+    "change": 6.79469303577207e-06,
+    "viable": 3,
+    "n": 4,
+    "nearest": [
+      "mushroom",
+      "mushroom",
+      "mushroom",
+      "mushroom"
+    ]
+  },
+  {
+    "t": 0.5,
+    "mse_a": 0.03466321527957916,
+    "mse_b": 0.05211310088634491,
+    "mass": 1139.2357177734375,
+    "change": 4.7911649744492024e-05,
+    "viable": 3,
+    "n": 4,
+    "nearest": [
+      "mushroom",
+      "mushroom",
+      "mushroom",
+      "mushroom"
+    ]
+  },
+  {
+    "t": 0.625,
+    "mse_a": 0.026408981531858444,
+    "mse_b": 0.029625777155160904,
+    "mass": 979.8029174804688,
+    "change": 1.3910608686273918e-05,
+    "viable": 4,
+    "n": 4,
+    "nearest": [
+      "mushroom",
+      "mushroom",
+      "mushroom",
+      "mushroom"
+    ]
+  },
+  {
+    "t": 0.75,
+    "mse_a": 0.03657582029700279,
+    "mse_b": 0.01753169670701027,
+    "mass": 904.3802490234375,
+    "change": 1.2054026228724979e-05,
+    "viable": 4,
+    "n": 4,
+    "nearest": [
+      "octopus",
+      "octopus",
+      "octopus",
+      "octopus"
+    ]
+  },
+  {
+    "t": 0.875,
+    "mse_a": 0.0463554710149765,
+    "mse_b": 0.01047978550195694,
+    "mass": 815.7778930664062,
+    "change": 1.6601954484940507e-05,
+    "viable": 4,
+    "n": 4,
+    "nearest": [
+      "octopus",
+      "octopus",
+      "octopus",
+      "octopus"
+    ]
+  },
+  {
+    "t": 1.0,
+    "mse_a": 0.05073815584182739,
+    "mse_b": 0.006617619656026363,
+    "mass": 728.369140625,
+    "change": 2.6462035748409107e-05,
+    "viable": 4,
+    "n": 4,
+    "nearest": [
+      "octopus",
+      "octopus",
+      "octopus",
+      "octopus"
+    ]
+  }
+]

@@ -1,0 +1,137 @@
+[
+  {
+    "t": 0.0,
+    "mse_a": 0.006421440746635199,
+    "mse_b": 0.03665933758020401,
+    "mass": 430.84033203125,
+    "change": 2.8460430257837288e-05,
+    "viable": 4,
+    "n": 4,
+    "nearest": [
+      "lizard",
+      "lizard",
+      "lizard",
+      "lizard"
+    ]
+  },
+  {
+    "t": 0.125,
+    "mse_a": 0.006590578239411116,
+    "mse_b": 0.0329340398311615,
+    "mass": 471.6550598144531,
+    "change": 4.26639016950503e-05,
+    "viable": 4,
+    "n": 4,
+    "nearest": [
+      "lizard",
+      "lizard",
+      "lizard",
+      "lizard"
+    ]
+  },
+  {
+    "t": 0.25,
+    "mse_a": 0.011068255640566349,
+    "mse_b": 0.02660028077661991,
+    "mass": 605.5482177734375,
+    "change": 9.705353295430541e-05,
+    "viable": 2,
+    "n": 4,
+    "nearest": [
+      "lizard",
+      "lizard",
+      "lizard",
+      "lizard"
+    ]
+  },
+  {
+    "t": 0.375,
+    "mse_a": 0.016149036586284637,
+    "mse_b": 0.022295992821455002,
+    "mass": 682.8623657226562,
+    "change": 8.678495942149311e-05,
+    "viable": 3,
+    "n": 4,
+    "nearest": [
+      "lizard",
+      "lizard",
+      "lizard",
+      "lizard"
+    ]
+  },
+  {
+    "t": 0.5,
+    "mse_a": 0.020403321832418442,
+    "mse_b": 0.016602180898189545,
+    "mass": 664.8878173828125,
+    "change": 6.646214751526713e-05,
+    "viable": 3,
+    "n": 4,
+    "nearest": [
+      "butterfly",
+      "butterfly",
+      "butterfly",
+      "butterfly"
+    ]
+  },
+  {
+    "t": 0.625,
+    "mse_a": 0.028976166620850563,
+    "mse_b": 0.010746324434876442,
+    "mass": 672.1775512695312,
+    "change": 1.9118073396384716e-05,
+    "viable": 4,
+    "n": 4,
+    "nearest": [
+      "butterfly",
+      "butterfly",
+      "butterfly",
+      "butterfly"
+    ]
+  },
+  {
+    "t": 0.75,
+    "mse_a": 0.036387622356414795,
+    "mse_b": 0.008554724976420403,
+    "mass": 716.6429443359375,
+    "change": 2.687662527023349e-05,
+    "viable": 4,
+    "n": 4,
+    "nearest": [
+      "butterfly",
+      "butterfly",
+      "butterfly",
+      "butterfly"
+    ]
+  },
+  {
+    "t": 0.875,
+    "mse_a": 0.03951924294233322,
+    "mse_b": 0.005476782098412514,
+    "mass": 683.5361938476562,
+    "change": 1.293744207941927e-05,
+    "viable": 4,
+    "n": 4,
+    "nearest": [
+      "butterfly",
+      "butterfly",
+      "butterfly",
+      "butterfly"
+    ]
+  },
+  {
+    "t": 1.0,
+    "mse_a": 0.04147607833147049,
+    "mse_b": 0.004967093467712402,
+    "mass": 657.0772705078125,
+    "change": 2.3280044842977077e-05,
+    "viable": 4,
+    "n": 4,
+    "nearest": [
+      "butterfly",
+      "butterfly",
+      "butterfly",
+      "butterfly"
+    ]
+  }
+]

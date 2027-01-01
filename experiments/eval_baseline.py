@@ -27,8 +27,9 @@ from pathlib import Path
 import torch
 
 from nca.data import load_target
-from nca.metrics import MAX_CHANGE, alpha_mass, is_viable, rgba_mse, step_change
-from nca.model import make_seed, rollout
+from nca.evaluate import measure, recovery_step
+from nca.metrics import MAX_CHANGE, alpha_mass
+from nca.model import make_seed
 from nca.pool import damage
 from nca.train import load_run
 from nca.viz import plot_curves
@@ -36,47 +37,6 @@ from nca.viz import plot_curves
 STEPS = 1000        # length of the persistence run
 DAMAGE_AT = 300     # step at which the organisms are damaged
 AFTER = 300         # steps followed after the damage
-RECOVERED = 0.1     # "recovered" = less than 10% of the extra error caused by the damage is left
-
-
-def measure(model, x: torch.Tensor, steps: int, target: torch.Tensor, chunk: int = 50):
-    """Run the NCA for `steps` steps from x, measuring every step.
-
-    Returns (final state, {"mse", "mass", "change", "viable"}), each a tensor
-    [steps + 1, n] (at step 0 change is 0 and viable is False). The rollout is done in chunks of `chunk` steps so that
-    only a few states are kept in memory at a time.
-    """
-    ref_mass = alpha_mass(target[None]).item()  # target[None]: [1, 4, H, W], alpha is channel 3
-    mse, mass, change = [rgba_mse(x, target)], [alpha_mass(x)], [torch.zeros(x.shape[0])]
-    viable = [torch.zeros(x.shape[0], dtype=torch.bool)]
-    done = 0
-    while done < steps:
-        states = rollout(model, x, min(chunk, steps - done))
-        for prev, cur in zip(states[:-1], states[1:]):
-            mse.append(rgba_mse(cur, target))
-            mass.append(alpha_mass(cur))
-            change.append(step_change(cur, prev))
-            viable.append(is_viable(cur, prev, ref_mass))
-        x = states[-1]
-        done += len(states) - 1
-    return x, {"mse": torch.stack(mse), "mass": torch.stack(mass), "change": torch.stack(change),
-               "viable": torch.stack(viable)}
-
-
-def recovery_step(mse: torch.Tensor) -> list[int | None]:
-    """Steps after the damage until each sample is back near its pre-damage error.
-
-    mse: [AFTER + 2, n], where row 0 is the error just *before* the damage and row 1
-    just after it. Returns one value per sample, None if it never recovers.
-    """
-    before, after = mse[0], mse[1]
-    threshold = before + RECOVERED * (after - before)
-    result = []
-    for i in range(mse.shape[1]):
-        ok = (mse[1:, i] <= threshold[i]).nonzero()
-        result.append(int(ok[0]) if len(ok) else None)
-    return result
-
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--runs", nargs="+",
