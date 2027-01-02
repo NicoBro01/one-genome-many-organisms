@@ -21,7 +21,6 @@ import torch
 from nca.data import load_targets
 from nca.evaluate import measure, recovery_step
 from nca.metrics import nearest_target
-from nca.model import broadcast_genome, make_seed
 from nca.pool import damage
 from nca.train import load_run
 from nca.viz import save_grid, to_rgb
@@ -41,10 +40,11 @@ targets = load_targets(names)
 labels = torch.arange(len(names)).repeat_interleave(args.n)  # 0,0,...,1,1,...
 own = targets[labels]                                        # each state's own target
 with torch.no_grad():
-    g = broadcast_genome(model.genome(labels), targets.shape[-1])
+    genomes = model.genome(labels)
+    x, g = model.make_seed(genomes), model.genome_map(genomes)  # g is None if the genome is in the seed
 
 torch.manual_seed(0)
-x, done, states, parts = make_seed(len(labels)), 0, {}, []
+done, states, parts = 0, {}, []
 for step in STEPS:
     x, m = measure(model, x, step - done, own, g=g)
     parts.append({k: v if done == 0 else v[1:] for k, v in m.items()})  # do not count step `done` twice

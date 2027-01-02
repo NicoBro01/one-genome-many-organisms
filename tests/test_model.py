@@ -262,3 +262,65 @@ def test_rollout_passes_the_genome():
     with torch.no_grad():  # like rollout: with gradients on, rounding differs by ~1e-7
         expected = model(make_seed(1, size=24), 5, g)
     assert torch.equal(states[-1], expected)
+
+
+# ---------------------------------------------------------------- G1: genome in the seed (Day 13)
+
+def seed_nca(**kw) -> NCA:
+    return NCA(variant="seed", num_genomes=4, genome_dim=8, **kw)
+
+
+def test_seed_variant_writes_genome():
+    # The genome sits in channels 4-11 of the centre cell only; alpha and the
+    # remaining hidden channels stay 1, as in the standard seed.
+    model = seed_nca()
+    g = model.genome(torch.tensor([2, 0]))
+    x = model.make_seed(g, size=16)
+    assert x.shape == (2, CHANNELS, 16, 16)
+    assert torch.equal(x[:, 4:12, 8, 8], g)
+    assert torch.all(x[:, 3, 8, 8] == 1) and torch.all(x[:, 12:, 8, 8] == 1)
+    x[:, :, 8, 8] = 0
+    assert torch.all(x == 0)  # every other cell is empty
+
+
+def test_seed_variant_has_no_extra_rule_inputs():
+    # The rule is the same size as without a genome: only the 4 x 8 table is added.
+    model = seed_nca()
+    assert model.rule[0].in_channels == 48
+    assert sum(p.numel() for p in model.parameters()) == 8320 + 32
+
+
+def test_seed_variant_no_g_map_needed():
+    model = seed_nca()
+    g = model.genome(torch.tensor([0]))
+    assert model.genome_map(g, 16) is None
+    model.step(model.make_seed(g, size=16))  # works without a map...
+    with pytest.raises(ValueError, match="genome"):  # ...and refuses one
+        model.step(model.make_seed(g, size=16), broadcast_genome(g, 16))
+
+
+def test_seed_accepts_arbitrary_genome():
+    # Hybrids and mutants use genomes that are not in the table.
+    model = random_rule(seed_nca(fire_rate=1.0))
+    a, b = model.genomes.weight[0], model.genomes.weight[1]
+    for g in (torch.randn(3, 8), ((a + b) / 2)[None]):
+        assert torch.isfinite(model(model.make_seed(g, size=24), 5)).all()
+
+
+def test_seed_different_genomes_differ():
+    model = random_rule(seed_nca(fire_rate=1.0))
+    out = model(model.make_seed(model.genome(torch.tensor([0, 1, 0])), size=24), 5)
+    assert not torch.allclose(out[0], out[1])
+    assert torch.allclose(out[0], out[2])
+
+
+def test_global_variant_keeps_the_standard_seed():
+    model = global_nca()
+    g = model.genome(torch.tensor([0, 1]))
+    assert torch.equal(model.make_seed(g, size=16), make_seed(2, size=16))
+    assert torch.equal(model.genome_map(g, 16), broadcast_genome(g, 16))
+
+
+def test_genome_must_fit_in_the_hidden_channels():
+    with pytest.raises(ValueError, match="genome_dim"):
+        NCA(variant="seed", num_genomes=4, genome_dim=13)

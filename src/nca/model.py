@@ -89,7 +89,8 @@ def alive_mask(x: torch.Tensor) -> torch.Tensor:
 
 # ------------------------------------------------------------------ the genome
 
-VARIANTS = ("none", "global")  # how the genome reaches the cells ("none": no genome)
+VARIANTS = ("none", "global", "seed")  # how the genome reaches the cells ("none": no genome)
+GENOME_START = 4  # "seed": the genome takes hidden channels 4 : 4 + D
 
 
 def broadcast_genome(g: torch.Tensor, size: int) -> torch.Tensor:
@@ -119,6 +120,9 @@ class NCA(nn.Module):
         "none"  : no genome; the rule only sees the perception (48 inputs).
         "global": every cell also reads its organism's genome, D learned numbers that
                   come from outside and never change during growth (48 + D inputs).
+        "seed"  : the genome is written only in the hidden channels of the seed cell. The
+                  rule sees no extra input: to build the right organism, the cells must
+                  learn to pass the information on as they multiply (inheritance).
     """
 
     def __init__(self, channels: int = CHANNELS, hidden: int = 128, fire_rate: float = 0.5,
@@ -128,6 +132,9 @@ class NCA(nn.Module):
             raise ValueError(f"unknown variant {variant!r}, expected one of {VARIANTS}")
         if variant != "none" and num_genomes < 1:
             raise ValueError(f"variant {variant!r} needs num_genomes >= 1")
+        if variant == "seed" and genome_dim > channels - GENOME_START:
+            raise ValueError(f"genome_dim {genome_dim} does not fit in the "
+                             f"{channels - GENOME_START} hidden channels")
         self.channels = channels
         self.fire_rate = fire_rate
         self.variant = variant
@@ -157,16 +164,33 @@ class NCA(nn.Module):
         """The genomes of organisms k: [n] integers -> [n, D]."""
         return self.genomes(k)
 
+    def make_seed(self, g: torch.Tensor, size: int = 72) -> torch.Tensor:
+        """One seed for each genome in g: [n, D] -> [n, C, size, size], on the device of g.
+
+        "seed": the centre cell carries the genome in channels 4 : 4 + D; the remaining
+        hidden channels stay 1. Gradients flow from the seed back to g, which is how the
+        genomes are learned. "global": the standard seed, the same for every genome.
+        """
+        x = make_seed(len(g), size, self.channels).to(g.device)
+        if self.variant == "seed":
+            x[:, GENOME_START:GENOME_START + g.shape[1], size // 2, size // 2] = g
+        return x
+
+    def genome_map(self, g: torch.Tensor, size: int = 72) -> torch.Tensor | None:
+        """What step() needs besides the state: the genome of every cell for "global",
+        None for "seed", where the state already contains everything."""
+        return broadcast_genome(g, size) if self.variant == "global" else None
+
     def step(self, x: torch.Tensor, g: torch.Tensor | None = None) -> torch.Tensor:
         """One update of the whole grid. x: [n, C, H, W] -> [n, C, H, W].
 
         g: [n, D, H, W], the genome read by each cell (see broadcast_genome); required
-        by the "global" variant and refused by "none".
+        by the "global" variant and refused by the others.
         """
         if self.variant == "global" and g is None:
             raise ValueError('the "global" variant needs a genome map g')
-        if self.variant == "none" and g is not None:
-            raise ValueError("this model has no genome: g must be None")
+        if self.variant != "global" and g is not None:
+            raise ValueError(f"the {self.variant!r} variant takes no genome map: g must be None")
         pre_alive = alive_mask(x)
 
         # 1. Perceive and decide: dx is how much each cell wants to change.

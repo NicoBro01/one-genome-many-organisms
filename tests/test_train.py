@@ -11,7 +11,7 @@ import torch
 
 import nca.train
 from nca.data import load_target, load_targets
-from nca.model import make_seed
+from nca.model import NCA, make_seed
 from nca.pool import SamplePool
 from nca.train import TrainConfig, batch_loss, get_device, load_run, lr_at, pool_batch, train
 
@@ -250,3 +250,35 @@ def test_config_saved_before_genomes_still_loads(tmp_path):
     path.write_text(json.dumps(settings))
     model, cfg = load_run(str(tmp_path))
     assert cfg.variant == "none" and model.variant == "none"
+
+
+# ---------------------------------------------------------------- G1: genome in the seed (Day 13)
+
+def test_pool_batch_uses_the_given_seed():
+    # The replacement seed is built for the label it inherits, and gradients can
+    # flow through it back to the genome table.
+    targets = load_targets(list(NAMES))
+    model = NCA(variant="seed", num_genomes=4)
+    pool = SamplePool(torch.zeros(8, 16, 72, 72), labels=torch.arange(8) % 4)
+    _, x, labels = pool_batch(pool, 4, targets, damage_n=1,
+                              seed_fn=lambda k: model.make_seed(model.genome(k)))
+    assert torch.equal(x[0, 4:12, 36, 36], model.genomes.weight[labels[0]])
+    x[0].sum().backward()
+    assert model.genomes.weight.grad[labels[0]].abs().sum() > 0
+
+
+@pytest.mark.parametrize("use_pool", [False, True])
+def test_seed_training_learns_the_genomes(tmp_path, use_pool):
+    cfg = tiny_config(tmp_path, steps=0, targets=NAMES, variant="seed", use_pool=use_pool, pool_size=16)
+    train(cfg)
+    before = load_run(str(tmp_path))[0].genomes.weight.detach().clone()
+    train(replace(cfg, steps=5))
+    assert not torch.equal(load_run(str(tmp_path))[0].genomes.weight, before)
+
+
+def test_resume_seed_matches_uninterrupted_run(tmp_path):
+    settings = dict(targets=NAMES, variant="seed", use_pool=True, pool_size=16, damage_n=1)
+    full = train(tiny_config(tmp_path / "full", steps=6, **settings))
+    train(tiny_config(tmp_path / "split", steps=3, **settings))
+    resumed = train(tiny_config(tmp_path / "split", steps=6, **settings), resume=True)
+    assert resumed == full

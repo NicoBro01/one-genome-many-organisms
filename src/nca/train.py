@@ -15,6 +15,7 @@ With several targets (Day 10) every sample has a label k and is compared with
 targets[k]; batches mix the organisms.
 With variant="global" (Day 11) the label also selects a genome, D learned numbers given
 to every cell: the only thing that tells the rule which organism to build.
+With variant="seed" (Day 13) the genome is written only in the seed cell.
 
 Run from the repository root, e.g.:
     uv run python -m nca.train --targets lizard --steps 8000 --out runs/growing
@@ -34,6 +35,7 @@ import csv
 import json
 import random
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -41,7 +43,7 @@ import torch
 import torch.nn as nn
 
 from nca.data import load_targets
-from nca.model import NCA, VARIANTS, broadcast_genome, make_seed
+from nca.model import NCA, VARIANTS, make_seed
 from nca.pool import SamplePool, damage
 
 
@@ -103,7 +105,8 @@ def batch_loss(x: torch.Tensor, targets: torch.Tensor, labels: torch.Tensor) -> 
 
 
 def pool_batch(pool: SamplePool, batch: int, targets: torch.Tensor,
-               damage_n: int = 0) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+               damage_n: int = 0, seed_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+               ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Take a training batch from the pool: (pool indices, states, labels).
 
     The states are sorted from the worst (furthest from their own target) to the best,
@@ -115,6 +118,11 @@ def pool_batch(pool: SamplePool, batch: int, targets: torch.Tensor,
     organism never changes. With a random label the hardest organism, which is replaced
     most often, would slowly disappear from the pool.
 
+    seed_fn(labels) builds the seeds for the given labels [n]; None = the standard seed.
+    With genomes in the seed this matters twice: the seed must carry the genome of its
+    own label, and it is the only sample through which the genomes receive gradients
+    (the other states come from the pool, where the history that produced them is gone).
+
     With damage_n > 0, the damage_n best states (the last ones) get a random disc
     erased: the NCA has to regrow the missing part within the rollout. We damage the
     best ones because they are complete organisms; damaging a half-grown or broken
@@ -125,7 +133,8 @@ def pool_batch(pool: SamplePool, batch: int, targets: torch.Tensor,
         errors = ((x[:, :4] - targets[labels]) ** 2).mean(dim=(1, 2, 3))  # one error per sample
     order = errors.argsort(descending=True)
     idx, x, labels = idx[order], x[order], labels[order]  # the same order for all three
-    x[0] = make_seed(1, size=x.shape[-1], channels=x.shape[1])[0].to(x.device)
+    seed = seed_fn(labels[:1]) if seed_fn else make_seed(1, size=x.shape[-1], channels=x.shape[1])
+    x[0] = seed[0].to(x.device)
     if damage_n > 0:
         x[-damage_n:] = damage(x[-damage_n:])
     return idx, x, labels
@@ -213,13 +222,20 @@ def train(cfg: TrainConfig, resume: bool = False) -> list[float]:
     k = len(targets)
 
     model = build_model(cfg).to(device)
+    has_genome = cfg.variant != "none"
+
+    def seeds(labels: torch.Tensor) -> torch.Tensor:
+        """Fresh seeds for these organisms, each with its own current genome (if any)."""
+        return model.make_seed(model.genome(labels)) if has_genome else make_seed(len(labels)).to(device)
+
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     losses: list[float] = []
     # The pool starts full of seeds, labelled 0, 1, ..., K-1, 0, 1, ... (the same number
     # for every target); it fills up with grown states as training goes on.
     pool = None
     if cfg.use_pool:
-        pool = SamplePool(make_seed(cfg.pool_size).to(device), labels=torch.arange(cfg.pool_size) % k)
+        labels = (torch.arange(cfg.pool_size) % k).to(device)
+        pool = SamplePool(seeds(labels).detach(), labels=labels)
 
     if resume:
         out = Path(cfg.out_dir)
@@ -257,14 +273,12 @@ def train(cfg: TrainConfig, resume: bool = False) -> list[float]:
         #      teaches the NCA to reach the target and *stay* there for a while,
         #      instead of hitting it only at one exact step.
         if pool is not None:
-            idx, x, labels = pool_batch(pool, cfg.batch, targets, cfg.damage_n)  # earlier states + one seed
+            idx, x, labels = pool_batch(pool, cfg.batch, targets, cfg.damage_n, seeds)  # earlier states + one seed
         else:
-            x = make_seed(cfg.batch).to(device)                      # always from scratch
             labels = torch.randint(k, (cfg.batch,)).to(device)       # a random organism each
+            x = seeds(labels)                                        # always from scratch
         n_steps = rng.randint(*cfg.rollout)
-        g = None
-        if cfg.variant == "global":
-            g = broadcast_genome(model.genome(labels), x.shape[-1])  # each sample's own genome
+        g = model.genome_map(model.genome(labels)) if has_genome else None  # a map only for "global"
         x = model(x, n_steps, g)
 
         # 3. Error: mean squared difference between the RGBA channels and each

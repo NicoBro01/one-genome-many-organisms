@@ -22,7 +22,6 @@ import torch
 from nca.data import load_targets
 from nca.evaluate import interpolate, measure
 from nca.metrics import alpha_mass, nearest_target, rgba_mse
-from nca.model import broadcast_genome, make_seed
 from nca.train import load_run
 from nca.viz import save_grid, to_rgb
 
@@ -47,13 +46,13 @@ ts = torch.linspace(0, 1, args.steps_t)
 t = ts.repeat_interleave(args.n)  # n seeds for each value of t
 with torch.no_grad():
     genomes = interpolate(model.genomes.weight[a], model.genomes.weight[b], t)
-    g = broadcast_genome(genomes, targets.shape[-1])
+    seeds, g = model.make_seed(genomes), model.genome_map(genomes)  # g is None if the genome is in the seed
 
 # A hybrid has no target, so the mass expected from a healthy one is the same mix of
 # its parents' masses.
 mass_a, mass_b = alpha_mass(targets[a:a + 1]), alpha_mass(targets[b:b + 1])
 torch.manual_seed(0)
-x, m = measure(model, make_seed(len(t)), args.steps, targets[a], ref_mass=(1 - t) * mass_a + t * mass_b, g=g)
+x, m = measure(model, seeds, args.steps, targets[a], ref_mass=(1 - t) * mass_a + t * mass_b, g=g)
 
 to_a, to_b = rgba_mse(x, targets[a]), rgba_mse(x, targets[b])
 nearest = nearest_target(x, targets)
